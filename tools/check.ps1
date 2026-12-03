@@ -9,6 +9,10 @@
 #   -Format      also runs dotnet format --verify-no-changes
 #   -Ascii       also scans text files for the characters the writing rules ban: dash glyphs, smart
 #                quotes, the ellipsis glyph, non-breaking spaces (same list as the ascii hook)
+#   -Conventions also scans for the csharp.md rules an analyzer cannot see: #region outside test
+#                projects, test projects not named Tests.*, xunit or NUnit instead of MSTest, a
+#                RootNamespace that differs from the project name, and more than one top-level
+#                class, record or struct in a file (test projects excepted)
 #   -ShipShape   also runs the ShipShapeCode CLI and fails on a High or Critical finding; skipped
 #                (and said so) when the CLI is not built. It uses the CLI as last built: rebuild it
 #                in the ShipShapeCode repo first if its rules changed.
@@ -18,7 +22,7 @@
 # repo's test projects and what locks them), and the switches above still apply on top of it.
 #
 # Run from anywhere:
-#   powershell -NoProfile -ExecutionPolicy Bypass -File tools\check.ps1 [-Format] [-Ascii] [-ShipShape]
+#   powershell -NoProfile -ExecutionPolicy Bypass -File tools\check.ps1 [-Format] [-Ascii] [-Conventions] [-ShipShape]
 #
 # Output, last line:
 #   PASS Name: build, tests (567), format (4.2s)
@@ -28,6 +32,7 @@
 param(
     [switch]$Format,
     [switch]$Ascii,
+    [switch]$Conventions,
     [switch]$ShipShape,
     [string]$Configuration = 'Debug'
 )
@@ -188,6 +193,105 @@ if ($Ascii) {
             Show-Lines $hits 20
             if ($hits.Count -gt 20) { Write-Output "$($hits.Count) lines in all" }
             $failed.Add("ascii ($($hits.Count) lines)")
+        }
+    }
+}
+
+if ($Conventions) {
+    $git = Invoke-Native "git -C `"$repo`" ls-files -co --exclude-standard"
+    if ($script:exitCode -ne 0) { $skipped.Add('conventions (not a git repo)') }
+    else {
+        $generated = '.g.cs', '.g.i.cs', '.designer.cs', '.generated.cs'
+        $files = @($git | Where-Object {
+            $rel = $_.Replace('\', '/')
+            $lower = $rel.ToLowerInvariant()
+            if ($rel -match '(^|/)(bin|obj|tools|Migrations)/') { return $false }
+            foreach ($suffix in $generated) { if ($lower.EndsWith($suffix)) { return $false } }
+            return $true
+        } | ForEach-Object { $_.Replace('\', '/') })
+        $hits = New-Object System.Collections.Generic.List[string]
+
+        # Test projects: a folder holding Tests.*.csproj, or a csproj that references a test framework.
+        $testDirs = New-Object System.Collections.Generic.List[string]
+        $frameworkPattern = '(Include|Sdk)\s*=\s*"(Microsoft\.NET\.Test\.Sdk|MSTest|xunit|NUnit)'
+        foreach ($file in @($files | Where-Object { $_.EndsWith('.csproj', [System.StringComparison]::OrdinalIgnoreCase) })) {
+            $full = Join-Path $repo $file
+            if (-not (Test-Path -LiteralPath $full -PathType Leaf)) { continue }
+            $text = [System.IO.File]::ReadAllText($full)
+            $projectName = [System.IO.Path]::GetFileNameWithoutExtension($file)
+            $isTests = $projectName.StartsWith('Tests.', [System.StringComparison]::Ordinal)
+            $isTestProject = $isTests -or ($text -match $frameworkPattern)
+            if ($isTestProject) {
+                $dir = ''
+                if ($file.Contains('/')) { $dir = $file.Substring(0, $file.LastIndexOf('/') + 1) }
+                $testDirs.Add($dir)
+                if (-not $isTests) { $hits.Add("${file} (test project not named Tests.*)") }
+                if ($text -match '(?i)Include\s*=\s*"(xunit|NUnit)[^"]*"') { $hits.Add("${file} (references $($Matches[1]); the standard is MSTest)") }
+            }
+            $rootNamespace = [regex]::Match($text, '<RootNamespace>\s*([^<]*?)\s*</RootNamespace>')
+            if ($rootNamespace.Success -and $rootNamespace.Groups[1].Value -notmatch '\$\(') {
+                # The default root namespace is the project name, whatever AssemblyName says.
+                if ($rootNamespace.Groups[1].Value -cne $projectName) {
+                    $hits.Add("${file} (RootNamespace $($rootNamespace.Groups[1].Value) is not the project name $projectName)")
+                }
+            }
+        }
+
+        $regionPattern = '^\s*#\s*region\b'
+        $typePattern = '^(?<indent>[ \t]*)(?:(?:public|internal|private|protected|static|sealed|abstract|partial|readonly|ref|unsafe|file|new)\s+)*(?:class|record\s+class|record\s+struct|record|struct)\s+\w+'
+        foreach ($file in @($files | Where-Object { $_.EndsWith('.cs', [System.StringComparison]::OrdinalIgnoreCase) })) {
+            $full = Join-Path $repo $file
+            if (-not (Test-Path -LiteralPath $full -PathType Leaf)) { continue }
+            $inTests = $false
+            foreach ($dir in $testDirs) {
+                if ($dir -eq '' -or $file.StartsWith($dir, [System.StringComparison]::OrdinalIgnoreCase)) { $inTests = $true; break }
+            }
+            if ($inTests) { continue }
+
+            $lines = [System.IO.File]::ReadAllLines($full)
+            $fileScoped = $false
+            foreach ($line in $lines) {
+                if ($line -match '^namespace\s+[\w.]+\s*;') { $fileScoped = $true; break }
+            }
+            $blockNamespace = (-not $fileScoped) -and (@($lines | Where-Object { $_ -match '^namespace\s+[\w.]+\s*(\{.*)?$' }).Count -gt 0)
+
+            $inComment = $false
+            $types = New-Object System.Collections.Generic.List[string]
+            $secondLine = 0
+            $lineNumber = 0
+            foreach ($raw in $lines) {
+                $lineNumber++
+                $line = $raw
+                if ($inComment) {
+                    $end = $line.IndexOf('*/')
+                    if ($end -lt 0) { continue }
+                    $line = $line.Substring($end + 2)
+                    $inComment = $false
+                }
+                $line = [regex]::Replace($line, '/\*.*?\*/', ' ')
+                $start = $line.IndexOf('/*')
+                if ($start -ge 0) { $line = $line.Substring(0, $start); $inComment = $true }
+                if ($line -match '^\s*//') { continue }
+
+                if ($line -match $regionPattern) { $hits.Add("${file}:${lineNumber} (#region)"); continue }
+
+                $m = [regex]::Match($line, $typePattern)
+                if (-not $m.Success) { continue }
+                $indent = $m.Groups['indent'].Value
+                if ($blockNamespace) { $topLevel = ($indent -eq '    ' -or $indent -eq "`t") } else { $topLevel = ($indent.Length -eq 0) }
+                if ($topLevel) {
+                    $types.Add(($m.Value.Trim() -split '\s+' | Select-Object -Last 1))
+                    if ($types.Count -eq 2) { $secondLine = $lineNumber }
+                }
+            }
+            if ($types.Count -gt 1) { $hits.Add("${file}:${secondLine} ($($types.Count) top-level types: $($types -join ', '))") }
+        }
+
+        if ($hits.Count -eq 0) { $passed.Add('conventions') }
+        else {
+            Show-Lines $hits 20
+            if ($hits.Count -gt 20) { Write-Output "$($hits.Count) findings in all" }
+            $failed.Add("conventions ($($hits.Count) findings)")
         }
     }
 }
